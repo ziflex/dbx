@@ -27,13 +27,15 @@
 //	ctx := context.Background()
 //	dbCtx := dbxDB.Context(ctx)
 //
-//	// Execute queries
-//	rows, err := dbCtx.Executor().QueryContext(dbCtx, "SELECT * FROM users")
+//	var count int
+//	if err := dbCtx.Executor().QueryRowContext(dbCtx, "SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+//	    return err
+//	}
 //
 // Transaction Example:
 //
-//	err := dbx.Transaction(ctx, dbxDB, func(txCtx dbx.Context) error {
-//	    _, err := txCtx.Executor().ExecContext(txCtx, "INSERT INTO users (name) VALUES (?)", "John")
+//	err = dbx.Transaction(ctx, dbxDB, func(txCtx dbx.Context) error {
+//	    _, err := txCtx.Executor().ExecContext(txCtx, "INSERT INTO users (name) VALUES ($1)", "John")
 //	    return err
 //	})
 package dbx
@@ -133,7 +135,7 @@ type (
 	//
 	// Example:
 	//	op := func(ctx dbx.Context) error {
-	//		_, err := ctx.Executor().ExecContext(ctx, "INSERT INTO users (name) VALUES (?)", "John")
+	//		_, err := ctx.Executor().ExecContext(ctx, "INSERT INTO users (name) VALUES ($1)", "John")
 	//		return err
 	//	}
 	Operation func(ctx Context) error
@@ -144,11 +146,9 @@ type (
 	//
 	// Example:
 	//	op := func(ctx dbx.Context) (int64, error) {
-	//		result, err := ctx.Executor().ExecContext(ctx, "INSERT INTO users (name) VALUES (?)", "John")
-	//		if err != nil {
-	//			return 0, err
-	//		}
-	//		return result.LastInsertId()
+	//		var id int64
+	//		err := ctx.Executor().QueryRowContext(ctx, "INSERT INTO users (name) VALUES ($1) RETURNING id", "John").Scan(&id)
+	//		return id, err
 	//	}
 	OperationWithResult[T any] func(ctx Context) (T, error)
 
@@ -182,9 +182,8 @@ type (
 		// Embed standard Go context for deadline, cancellation, and value propagation
 		context.Context
 
-		// Executor returns the appropriate sql executor for this context.
-		// Returns sql.Tx if this context was created within a transaction,
-		// otherwise returns sql.DB for direct database operations.
+		// Executor returns the database wrapper, transaction, or custom
+		// executor bound to this context.
 		Executor() Executor
 	}
 )

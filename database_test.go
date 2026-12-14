@@ -2,6 +2,7 @@ package dbx_test
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
@@ -47,18 +48,49 @@ func TestDatabase(t *testing.T) {
 	})
 
 	t.Run("Begin should create a transaction", func(t *testing.T) {
-		mockDB, mock, err := sqlmock.New()
-		require.NoError(t, err)
-		defer mockDB.Close()
-
+		mockDB, mock := newSQLMock(t)
 		mock.ExpectBegin()
+		mock.ExpectRollback()
 
 		db := dbx.New(mockDB)
 		tx, err := db.Begin()
 
-		assert.NoError(t, err)
-		assert.NotNil(t, tx)
-		assert.NoError(t, mock.ExpectationsWereMet())
+		require.NoError(t, err)
+		require.NotNil(t, tx)
+		require.NoError(t, tx.Rollback())
+	})
+
+	t.Run("executor supports prepared statements", func(t *testing.T) {
+		mockDB, mock := newSQLMock(t)
+		ctx := dbx.New(mockDB).Context(context.Background())
+		preparer, ok := ctx.Executor().(interface {
+			Prepare(string) (*sql.Stmt, error)
+			PrepareContext(context.Context, string) (*sql.Stmt, error)
+		})
+		require.True(t, ok)
+
+		mock.ExpectPrepare("SELECT 1").WillBeClosed()
+		legacy, err := preparer.Prepare("SELECT 1")
+		require.NoError(t, err)
+		defer legacy.Close()
+
+		mock.ExpectPrepare("SELECT 2").WillBeClosed().ExpectQuery().
+			WillReturnRows(sqlmock.NewRows([]string{testCountColumn}).AddRow(2))
+		stmt, err := preparer.PrepareContext(ctx, "SELECT 2")
+		require.NoError(t, err)
+		defer stmt.Close()
+
+		var count int
+		require.NoError(t, stmt.QueryRowContext(ctx).Scan(&count))
+		assert.Equal(t, 2, count)
+
+		child, cancel := context.WithCancel(ctx)
+		cancel()
+		unexpected, err := preparer.PrepareContext(child, "SELECT 3")
+		if unexpected != nil {
+			defer unexpected.Close()
+		}
+		assert.ErrorIs(t, err, context.Canceled)
 	})
 
 	t.Run("Exec should execute query", func(t *testing.T) {

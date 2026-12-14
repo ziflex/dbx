@@ -52,7 +52,12 @@ func TestTransactionOptions(t *testing.T) {
 			}
 
 			return dbx.Transaction(outer, db, func(inner dbx.Context) error {
-				assert.NotEqual(t, outer.Executor(), inner.Executor())
+				assert.NotSame(t, outer.Executor(), inner.Executor())
+				child, cancel := context.WithCancel(inner)
+				defer cancel()
+				found := dbx.FromContext(child)
+				require.NotNil(t, found)
+				assert.Same(t, inner.Executor(), found.Executor())
 
 				_, err := inner.Executor().Exec("SELECT 2")
 

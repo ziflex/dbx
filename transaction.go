@@ -9,13 +9,14 @@ import (
 
 // Transaction begins or reuses a transaction, executes the provided operation,
 // and handles commit or rollback automatically. If the context already contains
-// a transaction, it will be reused unless the WithNewTransaction option is specified.
+// a transaction, it will be reused even if beginner refers to a different database.
+// Use [WithNewTransaction] to start an independent transaction through beginner.
 //
 // Transaction lifecycle management:
 //   - If a new transaction is created, it's committed on successful operation or rolled back on error.
 //   - If an existing transaction is reused, commit/rollback is left to the outer transaction.
 //   - Any panic during operation execution triggers rollback if a new transaction was created.
-//   - If an operation and its rollback both fail, the returned error contains both failures.
+//   - If an operation and its rollback both fail, the error includes both failures unless rollback returns exactly [sql.ErrTxDone].
 //   - Transaction options apply only when a new transaction is created.
 //
 // Parameters:
@@ -30,9 +31,7 @@ import (
 // Example:
 //
 //	err := dbx.Transaction(ctx, db, func(txCtx dbx.Context) error {
-//	    _, err := txCtx.Executor().ExecContext(txCtx, "INSERT INTO users (name) VALUES (?)", "John")
-//	    if err != nil { return err } // triggers automatic rollback
-//	    _, err = txCtx.Executor().ExecContext(txCtx, "INSERT INTO profiles (user_id) VALUES (?)", userID)
+//	    _, err := txCtx.Executor().ExecContext(txCtx, "INSERT INTO users (name) VALUES ($1)", "John")
 //	    return err
 //	})
 func Transaction(ctx context.Context, beginner Beginner, op Operation, opts ...Option) error {
@@ -62,7 +61,7 @@ func Transaction(ctx context.Context, beginner Beginner, op Operation, opts ...O
 //	    var userID int64
 //	    err := txCtx.Executor().QueryRowContext(
 //	        txCtx,
-//	        "INSERT INTO users (name) VALUES (?) RETURNING id",
+//	        "INSERT INTO users (name) VALUES ($1) RETURNING id",
 //	        "John",
 //	    ).Scan(&userID)
 //	    return userID, err
@@ -131,7 +130,8 @@ func transactionWithInternal[T any](ctx context.Context, beginner Beginner, op O
 
 	if err != nil {
 		rollbackErr := tx.Rollback()
-		if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+		// A joined error may contain ErrTxDone alongside a driver failure.
+		if rollbackErr != nil && rollbackErr != sql.ErrTxDone {
 			return zero, errors.Join(err, fmt.Errorf("rollback transaction: %w", rollbackErr))
 		}
 
