@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
@@ -136,6 +137,22 @@ func TestTransaction(t *testing.T) {
 		assert.NotErrorIs(t, err, sql.ErrTxDone)
 	})
 
+	t.Run("retains rollback failures joined with ErrTxDone", func(t *testing.T) {
+		database, mock := newSQLMock(t)
+		operationErr := errors.New("operation failed")
+		rollbackErr := errors.New("driver cleanup failed")
+		mock.ExpectBegin()
+		mock.ExpectRollback().WillReturnError(errors.Join(sql.ErrTxDone, rollbackErr))
+
+		err := dbx.Transaction(context.Background(), database, func(dbx.Context) error {
+			return operationErr
+		})
+
+		require.ErrorIs(t, err, operationErr)
+		assert.ErrorIs(t, err, rollbackErr)
+		assert.ErrorIs(t, err, sql.ErrTxDone)
+	})
+
 	t.Run("rolls back and preserves a panic", func(t *testing.T) {
 		database, mock := newSQLMock(t)
 		db := dbx.New(database)
@@ -150,10 +167,11 @@ func TestTransaction(t *testing.T) {
 		})
 	})
 
-	t.Run("reuses an existing transaction", func(t *testing.T) {
+	t.Run("reuses an existing transaction even with a different beginner", func(t *testing.T) {
 		database, mock := newSQLMock(t)
 		db := dbx.New(database)
-		unusedBeginner := &beginnerOnly{db: database}
+		otherDatabase, _ := newSQLMock(t)
+		unusedBeginner := &beginnerOnly{db: otherDatabase}
 
 		mock.ExpectBegin()
 		mock.ExpectExec("SELECT 1").WillReturnResult(sqlmock.NewResult(1, 1))
@@ -177,6 +195,71 @@ func TestTransaction(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Zero(t, unusedBeginner.beginTxCalls)
+	})
+
+	t.Run("derived context keeps the outer transaction on a single connection", func(t *testing.T) {
+		type requestKey struct{}
+
+		database, mock := newSQLMock(t)
+		database.SetMaxOpenConns(1)
+		db := dbx.New(database)
+		outerErr := errors.New("outer operation failed")
+		root := context.Background()
+		parent := dbx.WithContext(root, db.Context(root))
+
+		mock.ExpectBegin()
+		mock.ExpectExec("UPDATE inventory").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectRollback()
+
+		err := dbx.Transaction(parent, db, func(outer dbx.Context) error {
+			child, cancel := context.WithTimeout(context.WithValue(outer, requestKey{}, 42), 2*time.Second)
+			defer cancel()
+
+			err := dbx.Transaction(child, db, func(inner dbx.Context) error {
+				assert.Same(t, outer.Executor(), inner.Executor())
+				assert.Equal(t, 42, inner.Value(requestKey{}))
+				assert.Equal(t, child.Done(), inner.Done())
+				_, err := inner.Executor().ExecContext(inner, "UPDATE inventory SET stock = stock - 1")
+
+				return err
+			})
+			if err != nil {
+				return err
+			}
+
+			return outerErr
+		})
+
+		require.ErrorIs(t, err, outerErr)
+		assert.Zero(t, database.Stats().WaitCount)
+	})
+
+	t.Run("canceled child cannot execute SQL on an embedded transaction", func(t *testing.T) {
+		database, mock := newSQLMock(t)
+		db := dbx.New(database)
+		mock.ExpectBegin()
+		mock.ExpectExec("SELECT 1").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		err := dbx.Transaction(context.Background(), db, func(outer dbx.Context) error {
+			child, cancel := context.WithCancel(dbx.WithContext(outer, outer))
+			cancel()
+
+			result, err := dbx.TransactionWithResult(child, db, func(inner dbx.Context) (int, error) {
+				assert.Same(t, outer.Executor(), inner.Executor())
+				_, err := inner.Executor().ExecContext(inner, "UPDATE inventory SET stock = 0")
+
+				return 1, err
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Zero(t, result)
+
+			_, err = outer.Executor().ExecContext(outer, "SELECT 1")
+
+			return err
+		})
+
+		require.NoError(t, err)
 	})
 
 	t.Run("leaves a reused transaction usable after a panic", func(t *testing.T) {

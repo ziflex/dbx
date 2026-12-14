@@ -17,8 +17,8 @@ type defaultDatabase struct {
 // automatic transaction management while preserving all the functionality
 // of the underlying sql.DB.
 //
-// The returned database also implements ContextCreator, allowing direct
-// context creation via the Context method.
+// The wrapper also supports [sql.DB.Prepare] and [sql.DB.PrepareContext]
+// through optional methods on the executor returned by Context.
 //
 // Parameters:
 //   - db: A properly initialized sql.DB instance. The caller remains responsible
@@ -37,7 +37,8 @@ type defaultDatabase struct {
 //	defer dbxDB.Close()
 //
 //	ctx := dbxDB.Context(context.Background())
-//	rows, err := ctx.Executor().QueryContext(ctx, "SELECT * FROM users")
+//	var count int
+//	err = ctx.Executor().QueryRowContext(ctx, "SELECT COUNT(*) FROM users").Scan(&count)
 func New(db *sql.DB) DatabaseWithContext {
 	return &defaultDatabase{db}
 }
@@ -79,6 +80,18 @@ func (d *defaultDatabase) Begin() (*sql.Tx, error) {
 //   - opts: Transaction options including isolation level and read-only flag
 func (d *defaultDatabase) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
 	return d.db.BeginTx(ctx, opts)
+}
+
+// Prepare prepares a statement on the underlying database.
+//
+//nolint:noctx // Match the legacy Prepare method on sql.DB and sql.Tx.
+func (d *defaultDatabase) Prepare(query string) (*sql.Stmt, error) {
+	return d.db.Prepare(query)
+}
+
+// PrepareContext uses ctx for preparation. The caller must close the statement.
+func (d *defaultDatabase) PrepareContext(ctx context.Context, query string) (*sql.Stmt, error) {
+	return d.db.PrepareContext(ctx, query)
 }
 
 // Exec executes a query without returning any rows.

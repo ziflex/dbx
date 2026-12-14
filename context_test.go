@@ -57,7 +57,9 @@ func TestContextHelpers(t *testing.T) {
 
 		// Extract it back
 		extractedCtx := dbx.FromContext(embeddedCtx)
-		assert.Equal(t, dbCtx, extractedCtx)
+		require.NotNil(t, extractedCtx)
+		assert.Same(t, db, extractedCtx.Executor())
+		assert.NotSame(t, dbCtx, extractedCtx)
 		assert.False(t, dbx.Is(embeddedCtx))
 		assert.NotEqual(t, dbCtx, embeddedCtx)
 		_, ok := dbx.As(embeddedCtx)
@@ -77,8 +79,50 @@ func TestContextHelpers(t *testing.T) {
 		dbCtx := db.Context(context.Background())
 
 		extracted := dbx.FromContext(dbCtx)
-		assert.Equal(t, dbCtx, extracted)
+		assert.Same(t, dbCtx, extracted)
 	})
+}
+
+func TestDerivedContext(t *testing.T) {
+	type requestKey struct{}
+
+	database, _ := newSQLMock(t)
+	db := dbx.New(database)
+	root := context.Background()
+	original := db.Context(root)
+
+	for name, parent := range map[string]context.Context{
+		"direct":   original,
+		"embedded": dbx.WithContext(root, original),
+	} {
+		t.Run(name, func(t *testing.T) {
+			deadline := time.Now().Add(time.Minute)
+			child, cancel := context.WithDeadline(context.WithValue(parent, requestKey{}, 42), deadline)
+			defer cancel()
+
+			assert.False(t, dbx.Is(child))
+			_, ok := dbx.As(child)
+			assert.False(t, ok)
+
+			found := dbx.FromContext(child)
+			require.NotNil(t, found)
+			// A different fallback executor must not replace the inherited one.
+			from := dbx.NewContextFrom(child, database)
+			for _, ctx := range []dbx.Context{found, from} {
+				assert.Same(t, db, ctx.Executor())
+				assert.Equal(t, 42, ctx.Value(requestKey{}))
+				got, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline)
+				assert.Equal(t, deadline, got)
+				assert.Equal(t, child.Done(), ctx.Done())
+			}
+
+			cancel()
+			assert.ErrorIs(t, found.Err(), context.Canceled)
+			assert.ErrorIs(t, from.Err(), context.Canceled)
+			assert.NoError(t, original.Err())
+		})
+	}
 }
 
 func TestNewContextFrom(t *testing.T) {

@@ -12,8 +12,7 @@ type (
 	ctxKey struct{}
 
 	// defaultContext implements the Context interface by wrapping a parent
-	// Go context and embedding a database executor. It delegates all standard
-	// context operations to the parent while providing access to the database executor.
+	// Go context and embedding a database executor.
 	defaultContext struct {
 		parent   context.Context // Parent Go context for standard context operations
 		executor Executor        // Database executor (sql.DB or sql.Tx)
@@ -80,9 +79,8 @@ func As(ctx context.Context) (Context, bool) {
 //
 // Example:
 //
-//	sqlDB, _ := sql.Open("postgres", connectionString)
 //	dbCtx := dbx.NewContext(context.Background(), sqlDB)
-//	result, err := dbCtx.Executor().ExecContext(dbCtx, "INSERT INTO users (name) VALUES (?)", "John")
+//	result, err := dbCtx.Executor().ExecContext(dbCtx, "INSERT INTO users (name) VALUES ($1)", "John")
 func NewContext(parent context.Context, exec Executor) Context {
 	return &defaultContext{
 		parent:   parent,
@@ -105,28 +103,14 @@ func NewContext(parent context.Context, exec Executor) Context {
 //
 //	db := dbx.New(sqlDB)
 //	dbCtx := dbx.NewDatabaseContext(context.Background(), db)
-//	result, err := dbCtx.Executor().ExecContext(dbCtx, "INSERT INTO users (name) VALUES (?)", "John")
+//	result, err := dbCtx.Executor().ExecContext(dbCtx, "INSERT INTO users (name) VALUES ($1)", "John")
 func NewDatabaseContext(parent context.Context, db Database) Context {
-	return &defaultContext{
-		parent:   parent,
-		executor: db,
-	}
+	return NewContext(parent, db)
 }
 
-// NewContextFrom attempts to find an existing dbx Context in the provided context,
-// or creates a new one using the provided creator if none is found.
-// This function is useful for ensuring that a dbx Context is available while
-// avoiding unnecessary Context creation when one already exists.
-//
-// The creator parameter can be either a ContextCreator, a Database, or any type that has
-// a Context(context.Context) Context method.
-//
-// Parameters:
-//   - ctx: The context to search for an existing dbx Context
-//   - creator: Either a ContextCreator, Database, or Transactor
-//
-// Returns:
-//   - Context: Either the existing dbx Context or a newly created one
+// NewContextFrom returns the result of [FromContext] if available. Otherwise
+// it creates a context using input, which must implement [ContextCreator],
+// [Database], or [Transactor]. It panics if the fallback is needed and unsupported.
 //
 // Example:
 //
@@ -153,16 +137,10 @@ func NewContextFrom(ctx context.Context, input any) Context {
 	}
 }
 
-// FromContext extracts a dbx Context from the provided Go context.
-// It first checks if the context itself is a dbx Context, then checks
-// if a dbx Context is stored as a value within the context using the
-// internal context key.
-//
-// Parameters:
-//   - ctx: The context to extract dbx Context from
-//
-// Returns:
-//   - Context: The extracted dbx Context, or nil if none found
+// FromContext returns ctx unchanged if it implements [Context]. Otherwise
+// it binds the nearest inherited or explicitly embedded executor to ctx,
+// preserving ctx's deadline, cancellation and values. It returns nil if
+// no dbx context is found.
 //
 // Example:
 //
@@ -177,16 +155,15 @@ func FromContext(ctx context.Context) Context {
 	}
 
 	if dbCtx, ok := ctx.Value(ctxKey{}).(Context); ok {
-		return dbCtx
+		return NewContext(ctx, dbCtx.Executor())
 	}
 
 	return nil
 }
 
-// WithContext embeds a dbx Context into a Go context as a value.
-// This allows the dbx Context to be retrieved later using FromContext.
-// This is useful when you need to pass a dbx Context through code that
-// expects a standard Go context.
+// WithContext makes dbCtx's executor available through [FromContext] on ctx
+// and its descendants. Context values and cancellation come from ctx.
+// Contexts created by [NewContext] already propagate their executor to children.
 //
 // Parameters:
 //   - ctx: The parent Go context
@@ -222,9 +199,12 @@ func (c *defaultContext) Err() error {
 	return c.parent.Err()
 }
 
-// Value delegates to the parent context's Value method.
-// Returns the value associated with this context for key, or nil if no value is associated with key.
+// Value exposes the nearest dbx context to standard context wrappers.
 func (c *defaultContext) Value(key interface{}) interface{} {
+	if _, ok := key.(ctxKey); ok {
+		return c
+	}
+
 	return c.parent.Value(key)
 }
 
